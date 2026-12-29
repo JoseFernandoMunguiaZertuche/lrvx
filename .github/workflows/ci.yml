@@ -409,7 +409,7 @@ jobs:
       run: PYTHONPATH=build/python python3 scripts/check_doc_examples.py --require-runtime
 
     - name: RL env→paper alpha-decay gate (synthetic)
-      run: PYTHONPATH=build/python python3 scripts/rl_alpha_decay_gate.py --max-decay 0.30
+      run: PYTHONPATH=build/python python3 scripts/rl_alpha_decay_gate.py
 
     - name: Run demo
       run: scripts/run-with-sanitizer-scan.sh ./build/demo/lrvx_demo
