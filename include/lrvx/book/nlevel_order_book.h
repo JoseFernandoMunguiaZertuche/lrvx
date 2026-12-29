@@ -51,7 +51,7 @@ class NLevelOrderBook : public IOrderBook
     {
       throw std::invalid_argument("NLevelOrderBook: tick size must be positive");
     }
-    _tickSizeDiv = math::make_fastdiv64((uint64_t)_tickSize.raw(), 1);
+    _tickSizeDiv = math::make_fastdiv64((uint64_t)_tickSize.raw());
     clear();
   }
 
@@ -314,18 +314,14 @@ class NLevelOrderBook : public IOrderBook
 
       auto acc = [&](const auto& vec, Side side)
       {
-        for (const auto& [p, _] : vec)
+        if (vec.empty())
         {
-          const int64_t t = ticks(p, side);
-          if (t < minIdx)
-          {
-            minIdx = t;
-          }
-          if (t > maxIdx)
-          {
-            maxIdx = t;
-          }
+          return;
         }
+        // A higher price never has a lower tick, so the ends are enough.
+        const auto [lo, hi] = std::ranges::minmax(vec, {}, &BookLevel::price);
+        minIdx = std::min(minIdx, ticks(lo.price, side));
+        maxIdx = std::max(maxIdx, ticks(hi.price, side));
       };
 
       acc(up.bids, Side::BUY);
@@ -340,11 +336,7 @@ class NLevelOrderBook : public IOrderBook
         reanchor(minIdx, maxIdx);
       }
 
-      _bids.fill({});
-      _asks.fill({});
-      _minBid = _minAsk = MAX_LEVELS;
-      _maxBid = _maxAsk = 0;
-      _bestBidIdx = _bestAskIdx = MAX_LEVELS;
+      clearLevels();
     }
     else
     {
@@ -384,18 +376,7 @@ class NLevelOrderBook : public IOrderBook
       }
       else if (had)
       {
-        if (i == _bestBidIdx)
-        {
-          _bestBidIdx = prevNonZeroBid(i);
-        }
-        if (i == _minBid)
-        {
-          _minBid = nextNonZeroBid(_minBid);
-        }
-        if (i == _maxBid)
-        {
-          _maxBid = normalizeUpperBound(prevNonZeroBid(_maxBid));
-        }
+        bidRemoved(i);
       }
     }
 
@@ -432,18 +413,7 @@ class NLevelOrderBook : public IOrderBook
       }
       else if (had)
       {
-        if (i == _bestAskIdx)
-        {
-          _bestAskIdx = nextNonZeroAsk(i);
-        }
-        if (i == _minAsk)
-        {
-          _minAsk = nextNonZeroAsk(_minAsk);
-        }
-        if (i == _maxAsk)
-        {
-          _maxAsk = normalizeUpperBound(prevNonZeroAsk(_maxAsk));
-        }
+        askRemoved(i);
       }
     }
   }
@@ -720,15 +690,27 @@ class NLevelOrderBook : public IOrderBook
 
   void clear()
   {
-    _bids.fill({});
-    _asks.fill({});
-    _minBid = _minAsk = MAX_LEVELS;
-    _maxBid = _maxAsk = 0;
+    clearLevels();
     _baseIndex = 0;
-    _bestBidIdx = _bestAskIdx = MAX_LEVELS;
   }
 
  private:
+  // Every level a side holds is between its two bounds.
+  void clearLevels()
+  {
+    if (_minBid < MAX_LEVELS)
+    {
+      std::fill(_bids.begin() + _minBid, _bids.begin() + _maxBid + 1, Quantity{});
+    }
+    if (_minAsk < MAX_LEVELS)
+    {
+      std::fill(_asks.begin() + _minAsk, _asks.begin() + _maxAsk + 1, Quantity{});
+    }
+    _minBid = _minAsk = MAX_LEVELS;
+    _maxBid = _maxAsk = 0;
+    _bestBidIdx = _bestAskIdx = MAX_LEVELS;
+  }
+
   // prevNonZeroBid / prevNonZeroAsk report "nothing found" as MAX_LEVELS, which
   // is the empty marker for the *lower* bounds but a one-past-the-end index for
   // the upper ones. Storing it unchanged in _maxAsk let the next consume walk to
@@ -828,6 +810,112 @@ class NLevelOrderBook : public IOrderBook
     }
   }
 
+  // Whether every level that a delta adds or changes on one side has a slot.
+  // Compares prices with the ends of the window, so no level needs its tick. A
+  // price half the int64 range away can pass for one inside; no window reaches
+  // both it and a level the book holds, so only an empty book must not ask.
+  bool staysInWindow(const auto& levels, Side side) const
+  {
+    const auto tick = static_cast<uint64_t>(_tickSize.raw());
+    if (tick > std::numeric_limits<uint64_t>::max() / 2 / MAX_LEVELS)
+    {
+      return false;  // the window is wider than the range of a price
+    }
+    // An ask between two ticks belongs to the higher one, a bid to the lower.
+    const uint64_t first =
+        static_cast<uint64_t>(_baseIndex) * tick - (side == Side::SELL ? tick - 1 : 0);
+    bool stays = true;
+    for (const auto& [p, q] : levels)
+    {
+      stays &= q.isZero() || static_cast<uint64_t>(p.raw()) - first < MAX_LEVELS * tick;
+    }
+    return stays;
+  }
+
+  // Close up the bounds of a side after its level at `i` has become empty.
+  void bidRemoved(size_t i)
+  {
+    if (i == _bestBidIdx)
+    {
+      _bestBidIdx = prevNonZeroBid(i);
+    }
+    if (i == _minBid)
+    {
+      _minBid = nextNonZeroBid(_minBid);
+    }
+    if (i == _maxBid)
+    {
+      _maxBid = normalizeUpperBound(prevNonZeroBid(_maxBid));
+    }
+  }
+
+  void askRemoved(size_t i)
+  {
+    if (i == _bestAskIdx)
+    {
+      _bestAskIdx = nextNonZeroAsk(i);
+    }
+    if (i == _minAsk)
+    {
+      _minAsk = nextNonZeroAsk(_minAsk);
+    }
+    if (i == _maxAsk)
+    {
+      _maxAsk = normalizeUpperBound(prevNonZeroAsk(_maxAsk));
+    }
+  }
+
+  struct NewLevels
+  {
+    int64_t lo = std::numeric_limits<int64_t>::max();
+    int64_t hi = std::numeric_limits<int64_t>::min();
+    bool outside = false;
+  };
+
+  // The ticks that one side of a delta adds or changes.
+  template <typename Levels>
+  NewLevels newLevels(const Levels& levels, Side side) const
+  {
+    NewLevels r;
+    const auto add = [&](Price p, int64_t t)
+    {
+      r.outside |= localIndex(p, side) >= MAX_LEVELS;
+      r.lo = std::min(r.lo, t);
+      r.hi = std::max(r.hi, t);
+    };
+
+    bool endRemoved = false;
+    for (const auto& [p, q] : levels)
+    {
+      const int64_t t = ticks(p, side);
+      if (q.isZero())
+      {
+        endRemoved |= t == r.lo || t == r.hi;
+        continue;
+      }
+      add(p, t);
+    }
+    if (!endRemoved)
+    {
+      return r;
+    }
+
+    // The delta names a price twice and removes it the second time. Such a level
+    // is not in the book afterwards and does not count.
+    r = {};
+    for (auto it = levels.begin(); it != levels.end(); ++it)
+    {
+      const int64_t t = ticks(it->price, side);
+      const auto removes = [&](const auto& later)
+      { return later.quantity.isZero() && ticks(later.price, side) == t; };
+      if (!it->quantity.isZero() && std::none_of(it + 1, levels.end(), removes))
+      {
+        add(it->price, t);
+      }
+    }
+    return r;
+  }
+
   // A delta feed re-sends a snapshot only on connect and on a sequence gap, so
   // between the two the tick window has to follow the market itself. Levels
   // landing outside it used to be dropped with no signal at all: about $25 of
@@ -835,41 +923,45 @@ class NLevelOrderBook : public IOrderBook
   // with no recovery short of a reconnect. The usable range is half the level
   // count, not all of it, because re-anchoring centres the window on the market.
   //
-  // The window moves only when everything already in the book still fits
-  // alongside the new level. That keeps one far-off quote -- a stale price, a
+  // The window moves only when everything that stays in the book still fits
+  // alongside the new levels. That keeps one far-off quote -- a stale price, a
   // fat finger, a venue placeholder -- from evicting live depth, which is the
   // one thing the old silent drop did get right.
   void reanchorForDelta(const BookUpdate& up)
   {
-    int64_t lo = std::numeric_limits<int64_t>::max();
-    int64_t hi = std::numeric_limits<int64_t>::min();
-
-    auto scan = [&](const auto& vec, Side side)
-    {
-      for (const auto& [p, q] : vec)
-      {
-        if (q.isZero())
-        {
-          // A removal names a price the book cannot be holding out here.
-          continue;
-        }
-        const int64_t t = ticks(p, side);
-        const int64_t local = t - _baseIndex;
-        if (local >= 0 && local < static_cast<int64_t>(MAX_LEVELS))
-        {
-          continue;
-        }
-        lo = std::min(lo, t);
-        hi = std::max(hi, t);
-      }
-    };
-
-    scan(up.bids, Side::BUY);
-    scan(up.asks, Side::SELL);
-
-    if (lo > hi)
+    const bool empty = _minBid >= MAX_LEVELS && _minAsk >= MAX_LEVELS;
+    if (!empty && staysInWindow(up.bids, Side::BUY) && staysInWindow(up.asks, Side::SELL))
     {
       return;
+    }
+
+    const NewLevels bids = newLevels(up.bids, Side::BUY);
+    const NewLevels asks = newLevels(up.asks, Side::SELL);
+    if (!bids.outside && !asks.outside)
+    {
+      return;
+    }
+    int64_t lo = std::min(bids.lo, asks.lo);
+    int64_t hi = std::max(bids.hi, asks.hi);
+
+    // A level this delta removes must not hold the window back.
+    for (const auto& [p, q] : up.bids)
+    {
+      const size_t i = localIndex(p, Side::BUY);
+      if (q.isZero() && i < MAX_LEVELS && !_bids[i].isZero())
+      {
+        _bids[i] = Quantity{};
+        bidRemoved(i);
+      }
+    }
+    for (const auto& [p, q] : up.asks)
+    {
+      const size_t i = localIndex(p, Side::SELL);
+      if (q.isZero() && i < MAX_LEVELS && !_asks[i].isZero())
+      {
+        _asks[i] = Quantity{};
+        askRemoved(i);
+      }
     }
 
     if (_minBid < MAX_LEVELS)
